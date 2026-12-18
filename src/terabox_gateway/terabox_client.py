@@ -173,6 +173,14 @@ async def fetch_download_link(
                 bool(data.get("sign")) if isinstance(data, dict) else False,
                 bool(data.get("timestamp")) if isinstance(data, dict) else False,
             )
+            # Some TeraBox deployments wrap share metadata in a nested data object.
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                nested = data["data"]
+                if isinstance(nested.get("list"), list):
+                    data = {**data, **nested}
+                else:
+                    data = {**data, **{k: v for k, v in nested.items() if k not in data}}
+
             errno = data.get("errno", -1)
             if str(errno) not in ("0", "None"):
                 message = data.get("errmsg") or data.get("show_msg") or "TeraBox rejected the share request"
@@ -193,6 +201,9 @@ async def fetch_download_link(
                 "uk": data.get("uk"),
                 "sign": data.get("sign"),
                 "timestamp": data.get("timestamp"),
+                "_response_keys": list(data.keys()),
+                "_errno": data.get("errno"),
+                "_errmsg": data.get("errmsg") or data.get("show_msg"),
             }
             result.js_token = js_token
             result.share_url = final_url
@@ -356,6 +367,9 @@ async def fetch_direct_links(
                         "is_directory": item.get("isdir") == "1",
                         "_resolver_debug": {
                             "share_metadata_fields": [k for k in ("shareid", "uk", "sign", "timestamp") if metadata.get(k)],
+                            "metadata_response_keys": metadata.get("_response_keys", []),
+                            "metadata_errno": metadata.get("_errno"),
+                            "metadata_error": metadata.get("_errmsg"),
                             "missing_dlinks": len(missing_dlinks),
                             "has_dlink": bool(dlink),
                             "has_redirect": bool(direct_link),
