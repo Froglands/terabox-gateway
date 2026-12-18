@@ -441,15 +441,21 @@ async def fetch_direct_links(
                 if dlink:
                     try:
                         async with AsyncSession(
-                            impersonate="chrome124", timeout=35,
+                            impersonate="chrome124", timeout=10,
                             headers={"User-Agent": TERABOX_CHROME_UA,
-                                     "Cookie": cookie, "Referer": origin + "/"},
+                                     "Cookie": cookie, "Referer": origin + "/",
+                                     "Range": "bytes=0-0"},
                         ) as download_session:
+                            # Keep the signed TeraBox dlink as a usable fallback.
+                            # CDN verification is best-effort: some CDN edges reject
+                            # server-side TLS probes even though the browser can fetch
+                            # the signed URL. Never make link delivery depend on it.
+                            direct_link = dlink
                             response = await download_session.get(
                                 dlink, allow_redirects=True, stream=True,
                             )
                             cdn_status = response.status_code
-                            if cdn_status < 400:
+                            if cdn_status in (200, 206, 301, 302, 303, 307, 308):
                                 direct_link = str(response.url) or dlink
                             close = getattr(response, "close", None)
                             if callable(close):
