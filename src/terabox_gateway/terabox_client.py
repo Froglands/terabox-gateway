@@ -164,6 +164,15 @@ async def fetch_download_link(
                         except Exception:
                             return {"error": "TeraBox returned a non-JSON share response", "errno": -1}
 
+            logging.warning(
+                "TeraBox share metadata: keys=%s errno=%s shareid=%s uk=%s sign=%s timestamp=%s",
+                list(data.keys()) if isinstance(data, dict) else [],
+                data.get("errno") if isinstance(data, dict) else None,
+                bool(data.get("shareid")) if isinstance(data, dict) else False,
+                bool(data.get("uk")) if isinstance(data, dict) else False,
+                bool(data.get("sign")) if isinstance(data, dict) else False,
+                bool(data.get("timestamp")) if isinstance(data, dict) else False,
+            )
             errno = data.get("errno", -1)
             if str(errno) not in ("0", "None"):
                 message = data.get("errmsg") or data.get("show_msg") or "TeraBox rejected the share request"
