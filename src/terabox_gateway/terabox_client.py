@@ -472,13 +472,13 @@ async def fetch_direct_links(
         if isinstance(files, dict) and "error" in files:
             return files
 
-        # Signed dlinks are tied to the issuing cookie and User-Agent. Resolve
-        # each in a clean Chrome-impersonated session, separate from API cookies.
+        # TeraBox signed dlinks are the download URLs. Do not probe them here:
+        # CDN edges can stall server-side requests (especially from serverless
+        # regions), while the browser/client can still consume the signed URL.
+        # Return the signed URL immediately and label its verification honestly.
         session_cookies = load_cookies()
         metadata = getattr(files, "share_metadata", {}) or {}
         if session_cookies and metadata.get("home_origin"):
-            from curl_cffi.requests import AsyncSession
-            cookie = _cookie_header(session_cookies)
             origin = metadata["home_origin"]
             results = FileList()
             results.used_cookies = True
@@ -486,38 +486,12 @@ async def fetch_direct_links(
                 if not isinstance(item, dict):
                     continue
                 dlink = item.get("dlink") or ""
-                direct_link = None
-                cdn_status = None
-                if dlink:
-                    try:
-                        async with AsyncSession(
-                            impersonate="chrome124", timeout=10,
-                            headers={"User-Agent": TERABOX_CHROME_UA,
-                                     "Cookie": cookie, "Referer": origin + "/",
-                                     "Range": "bytes=0-0"},
-                        ) as download_session:
-                            # Keep the signed TeraBox dlink as a usable fallback.
-                            # CDN verification is best-effort: some CDN edges reject
-                            # server-side TLS probes even though the browser can fetch
-                            # the signed URL. Never make link delivery depend on it.
-                            direct_link = dlink
-                            response = await download_session.get(
-                                dlink, allow_redirects=True, stream=True,
-                            )
-                            cdn_status = response.status_code
-                            if cdn_status in (200, 206, 301, 302, 303, 307, 308):
-                                direct_link = str(response.url) or dlink
-                            close = getattr(response, "close", None)
-                            if callable(close):
-                                close()
-                    except Exception as exc:
-                        logging.warning("TeraBox CDN verification failed: %s", type(exc).__name__)
                 results.append({
                     "filename": item.get("server_filename", "Unknown"),
                     "size": get_formatted_size(item.get("size", 0)),
                     "size_bytes": item.get("size", 0),
                     "link": dlink,
-                    "direct_link": direct_link,
+                    "direct_link": dlink or None,
                     "thumbnail": (item.get("thumbs") or {}).get("url3", ""),
                     "fs_id": item.get("fs_id", ""),
                     "path": item.get("path", ""),
@@ -525,9 +499,11 @@ async def fetch_direct_links(
                     "_resolver_debug": {
                         "authenticated_home": origin,
                         "has_dlink": bool(dlink),
-                        "cdn_status": cdn_status,
-                        "has_direct_link": bool(direct_link),
+                        "cdn_status": None,
+                        "cdn_verified": False,
+                        "has_direct_link": bool(dlink),
                         "used_cookie": True,
+                        "link_type": "terabox_signed_dlink",
                     },
                 })
             return results
