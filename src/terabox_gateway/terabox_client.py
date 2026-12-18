@@ -59,7 +59,7 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
     cookie = _cookie_header(cookie_map)
     common = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
     async with AsyncSession(
-        impersonate="chrome124", timeout=35,
+        impersonate="chrome124", timeout=20,
         headers={"User-Agent": TERABOX_CHROME_UA, "Cookie": cookie,
                  "Accept": "application/json, text/plain, */*",
                  "Accept-Language": "en-US,en;q=0.9"},
@@ -70,7 +70,7 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
             try:
                 response = await session.get(
                     candidate + "/api/check/login", params=common,
-                    headers={"Referer": candidate + "/main"},
+                    headers={"Referer": candidate + "/main"}, timeout=5,
                 )
                 payload = json.loads(response.text)
                 if str(payload.get("errno", -1)) == "0" and str(payload.get("uk") or "0") != "0":
@@ -153,14 +153,64 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
                     if isinstance(child, dict):
                         queue.append((child, depth + 1))
 
+        # Listing metadata alone is not a downloadable URL. Ask TeraBox for
+        # signed dlinks using the authenticated share/download endpoint.
+        share_id = data.get("shareid") or data.get("share_id")
+        uk, sign, timestamp = data.get("uk"), data.get("sign"), data.get("timestamp")
+        missing_ids = [
+            str(row.get("fs_id")) for row in collected
+            if row.get("fs_id") and not row.get("dlink")
+        ]
+        if missing_ids and all((share_id, uk, sign, timestamp)):
+            download_params = {
+                **common, "jsToken": token_match.group(1),
+                "shareid": str(share_id), "sign": str(sign),
+                "timestamp": str(timestamp),
+            }
+            for offset in range(0, len(missing_ids), 20):
+                batch = missing_ids[offset:offset + 20]
+                form = {
+                    "product": "share", "nozip": "0",
+                    "fid_list": json.dumps(batch, separators=(",", ":")),
+                    "uk": str(uk), "primaryid": str(share_id),
+                }
+                try:
+                    dl_response = await session.post(
+                        home + "/share/download", params=download_params, data=form,
+                        headers={"Referer": home + "/s/1" + surl,
+                                 "X-Requested-With": "XMLHttpRequest",
+                                 "Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    dl_data = json.loads(dl_response.text)
+                    if isinstance(dl_data.get("data"), dict):
+                        dl_data = {**dl_data, **dl_data["data"]}
+                    if str(dl_data.get("errno", -1)) == "0":
+                        rows = dl_data.get("list") or []
+                        by_id = {
+                            str(row.get("fs_id")): row.get("dlink")
+                            for row in rows if isinstance(row, dict) and row.get("dlink")
+                        }
+                        common_dlink = dl_data.get("dlink") or ""
+                        for row in collected:
+                            fid = str(row.get("fs_id", ""))
+                            if fid in by_id:
+                                row["dlink"] = by_id[fid]
+                            elif fid in batch and common_dlink:
+                                row["dlink"] = common_dlink
+                    else:
+                        logging.warning("Authenticated share/download errno=%s", dl_data.get("errno"))
+                except Exception as exc:
+                    logging.warning("Authenticated share/download failed: %s", type(exc).__name__)
+
         result = FileList(collected)
         result.used_cookies = True
         result.share_metadata = {
-            "shareid": data.get("shareid") or data.get("share_id"),
-            "uk": data.get("uk"), "home_origin": home,
-            "cookie_header": cookie, "_response_keys": list(data.keys()),
+            "shareid": share_id, "uk": uk, "sign": sign,
+            "timestamp": timestamp, "home_origin": home,
+            "_response_keys": list(data.keys()),
             "_errno": data.get("errno"), "folder_entries": len(data["list"]),
             "recursive_files": len(collected),
+            "files_with_dlink": sum(1 for row in collected if row.get("dlink")),
         }
         result.js_token = token_match.group(1)
         result.share_url = home + "/s/1" + surl
@@ -471,7 +521,7 @@ async def fetch_direct_links(
                     "thumbnail": (item.get("thumbs") or {}).get("url3", ""),
                     "fs_id": item.get("fs_id", ""),
                     "path": item.get("path", ""),
-                    "is_directory": item.get("isdir") == "1",
+                    "is_directory": str(item.get("isdir", item.get("is_directory", "0"))).lower() in ("1", "true"),
                     "_resolver_debug": {
                         "authenticated_home": origin,
                         "has_dlink": bool(dlink),
@@ -577,7 +627,7 @@ async def fetch_direct_links(
                         "thumbnail": (item.get("thumbs") or {}).get("url3", ""),
                         "fs_id": item.get("fs_id", ""),
                         "path": item.get("path", ""),
-                        "is_directory": item.get("isdir") == "1",
+                        "is_directory": str(item.get("isdir", item.get("is_directory", "0"))).lower() in ("1", "true"),
                         "_resolver_debug": {
                             "share_metadata_fields": [k for k in ("shareid", "uk", "sign", "timestamp") if metadata.get(k)],
                             "metadata_response_keys": metadata.get("_response_keys", []),
