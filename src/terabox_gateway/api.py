@@ -8,7 +8,7 @@ Business logic has been separated into dedicated modules:
 - terabox_client.py: TeraBox API client logic
 """
 
-from flask import Flask, request, jsonify, Response, send_from_directory
+from flask import Flask, request, jsonify, Response, send_from_directory, redirect
 from datetime import datetime, timezone
 import logging
 import time
@@ -466,6 +466,44 @@ async def admin_proxy(subpath):
         logging.error(f"Admin proxy error: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
+
+
+@app.route("/download", methods=["GET"])
+@rate_limit
+async def download_file():
+    """Resolve a shared file and redirect the client to its signed TeraBox URL."""
+    try:
+        surl = (request.args.get("surl") or "").strip()
+        fs_id = (request.args.get("fs_id") or "").strip()
+        password = request.args.get("pwd", "")
+        if not surl or not fs_id:
+            return jsonify({"status": "error", "error": "Required parameters: surl and fs_id"}), 400
+        if len(surl) > 160 or not surl.replace("-", "").replace("_", "").isalnum():
+            return jsonify({"status": "error", "error": "Invalid share ID"}), 400
+
+        share_url = f"https://www.terabox.com/s/{surl}"
+        files = await fetch_download_link(share_url, password)
+        if isinstance(files, dict) and files.get("error"):
+            return jsonify({"status": "error", "error": files.get("error"),
+                            "errno": files.get("errno")}), 502
+
+        selected = next((row for row in files if isinstance(row, dict)
+                         and str(row.get("fs_id")) == fs_id), None)
+        if not selected:
+            return jsonify({"status": "error", "error": "File not found in shared folder"}), 404
+        dlink = selected.get("dlink") or ""
+        if not dlink.startswith("https://") or not any(
+            host in dlink.lower() for host in ("terabox.com", "1024terabox.com", "1024tera.com")
+        ):
+            return jsonify({"status": "error", "error": "TeraBox did not provide a valid signed download URL"}), 502
+
+        response = redirect(dlink, code=302)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+    except Exception as exc:
+        logging.exception("TeraBox download redirect failed")
+        return jsonify({"status": "error", "error": type(exc).__name__}), 500
 
 
 @app.route("/swagger.json", methods=["GET"])
