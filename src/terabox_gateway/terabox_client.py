@@ -24,6 +24,110 @@ class FileList(list):
     share_url: str = ""
 
 
+TERABOX_HOME_HOSTS = (
+    "https://dm.1024terabox.com",
+    "https://www.1024terabox.com",
+    "https://www.terabox.app",
+    "https://www.1024tera.com",
+    "https://www.terabox.com",
+)
+TERABOX_CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+def _cookie_header(cookie_map: Dict[str, str]) -> str:
+    return "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
+
+
+async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], password: str = ""):
+    """Use the cookie-bound account host and its own jsToken to obtain dlinks."""
+    import json
+    import re
+    from urllib.parse import urlparse
+    from curl_cffi.requests import AsyncSession
+
+    parsed = urlparse(url)
+    match = re.search(r"/s/([^/?#]+)", parsed.path)
+    surl = match.group(1) if match else parse_qs(parsed.query).get("surl", [""])[0]
+    if surl.startswith("1") and "/s/" in parsed.path:
+        surl = surl[1:]
+    if not surl:
+        return {"error": "Could not extract TeraBox short share ID", "errno": -1}
+
+    cookie = _cookie_header(cookie_map)
+    common = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
+    async with AsyncSession(
+        impersonate="chrome124", timeout=35,
+        headers={"User-Agent": TERABOX_CHROME_UA, "Cookie": cookie,
+                 "Accept": "application/json, text/plain, */*",
+                 "Accept-Language": "en-US,en;q=0.9"},
+    ) as session:
+        home = ""
+        last_error = ""
+        for candidate in TERABOX_HOME_HOSTS:
+            try:
+                response = await session.get(
+                    candidate + "/api/check/login", params=common,
+                    headers={"Referer": candidate + "/main"},
+                )
+                payload = json.loads(response.text)
+                if str(payload.get("errno", -1)) == "0" and str(payload.get("uk") or "0") != "0":
+                    home = candidate
+                    break
+                last_error = f"{candidate}: errno={payload.get('errno')}"
+            except Exception as exc:
+                last_error = f"{candidate}: {type(exc).__name__}"
+        if not home:
+            return {"error": "COOKIE_JSON tidak dikenali sebagai sesi login TeraBox. Pastikan cookie ndus masih aktif.",
+                    "errno": -6, "diagnostic": last_error or "No account host accepted cookie"}
+
+        page = await session.get(home + "/main", allow_redirects=True,
+                                 headers={"Accept": "text/html,application/xhtml+xml,*/*"})
+        html = page.text or ""
+        token_match = (
+            re.search(r'fn%28%22([0-9A-Fa-f]{60,})%22%29', html)
+            or re.search(r'"jsToken"\s*:\s*"([0-9A-Fa-f]{60,})"', html)
+        )
+        if not token_match:
+            return {"error": "Gagal mengambil jsToken dari halaman akun TeraBox", "errno": 4000020}
+        params = {
+            **common, "jsToken": token_match.group(1), "shorturl": surl,
+            "root": "1", "page": "1", "num": "100",
+        }
+        bd = re.search(r'"bdstoken"\s*:\s*"([0-9a-fA-F]{32})"', html, re.I)
+        if bd:
+            params["bdstoken"] = bd.group(1)
+        if password:
+            params["pwd"] = password
+        response = await session.get(
+            home + "/share/list", params=params,
+            headers={"Referer": home + "/s/1" + surl,
+                     "X-Requested-With": "XMLHttpRequest"},
+        )
+        try:
+            data = json.loads(response.text)
+        except Exception:
+            return {"error": f"TeraBox share/list returned HTTP {response.status_code} with non-JSON body", "errno": -1}
+        if isinstance(data.get("data"), dict):
+            data = {**data, **data["data"]}
+        if str(data.get("errno", -1)) != "0" or not isinstance(data.get("list"), list):
+            return {"error": data.get("errmsg") or data.get("show_msg") or "TeraBox menolak share/list",
+                    "errno": data.get("errno", -1), "diagnostic": "authenticated_share_list"}
+        result = FileList(data["list"])
+        result.used_cookies = True
+        result.share_metadata = {
+            "shareid": data.get("shareid") or data.get("share_id"),
+            "uk": data.get("uk"), "home_origin": home,
+            "cookie_header": cookie, "_response_keys": list(data.keys()),
+            "_errno": data.get("errno"),
+        }
+        result.js_token = token_match.group(1)
+        result.share_url = home + "/s/1" + surl
+        return result
+
+
 async def fetch_download_link(
     url: str, password: str = ""
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
@@ -51,6 +155,8 @@ async def fetch_download_link(
             return {"error": "Unsupported TeraBox domain", "errno": -1}
 
         session_cookies = load_cookies()
+        if session_cookies:
+            return await _authenticated_share_list(url, session_cookies, password)
         timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=20)
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
         request_headers = {
