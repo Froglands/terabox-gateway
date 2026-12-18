@@ -77,34 +77,27 @@ async def fetch_download_link(
                 html = await page_response.text(errors="ignore")
                 final_url = str(page_response.url)
 
-            # The share page can expose jsToken in a direct assignment or in
-            # an encoded eval/decodeURIComponent script.
+            # TeraBox's current page embeds both jsToken and dp-logid.
             token_patterns = (
-                r"""(?:window\.)?jsToken\s*[:=]\s*["']([^"'\s]+)["']""",
-                r"""jsToken\s*[,=]\s*["']([^"'\s]+)["']""",
+                r"""(?:window\\.)?jsToken\\s*[:=]\\s*["']([^"'\\s]+)["']""",
+                r"""jsToken\\s*[,=]\\s*["']([^"'\\s]+)["']""",
+                r"""fn%28%22([^%]+)%22%29""",
                 r"""%22([A-Fa-f0-9]{32,})%22""",
             )
-            js_token = None
-            for pattern in token_patterns:
-                match = re.search(pattern, html, re.I)
-                if match:
-                    js_token = match.group(1)
-                    break
+            js_token = next((m.group(1) for p in token_patterns if (m := re.search(p, html, re.I))), None)
             if not js_token:
-                return {
-                    "error": "TeraBox did not expose a jsToken for this share",
-                    "errno": -1,
-                    "message": "The share page may require browser verification or a valid session cookie.",
-                }
+                return {"error": "TeraBox did not expose a jsToken for this share", "errno": -1,
+                        "message": "The share page may require browser verification or a valid session cookie."}
+
+            log_match = re.search(r"""dp-logid[=:"\\s]+([0-9]+)""", html, re.I)
+            dp_logid = log_match.group(1) if log_match else ""
 
             final_parsed = urlparse(final_url)
             query_surl = parse_qs(final_parsed.query).get("surl", [])
             if query_surl:
                 surl = query_surl[0]
             else:
-                match = re.search(r"/s/([^/?#]+)", final_parsed.path)
-                if not match:
-                    match = re.search(r"/s/([^/?#]+)", parsed.path)
+                match = re.search(r"/s/([^/?#]+)", final_parsed.path) or re.search(r"/s/([^/?#]+)", parsed.path)
                 surl = match.group(1) if match else ""
             if surl.startswith("1"):
                 surl = surl[1:]
@@ -115,11 +108,11 @@ async def fetch_download_link(
                 **headers,
                 "Accept": "application/json, text/plain, */*",
                 "Referer": final_url,
+                "Origin": f"{final_parsed.scheme}://{final_parsed.netloc}",
                 "X-Requested-With": "XMLHttpRequest",
             }
-            # shorturlinfo returns the share signature fields needed by the
-            # download endpoint; share/list is retained as a compatibility fallback.
-            info_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "api/shorturlinfo")
+            origin = f"{final_parsed.scheme}://{final_parsed.netloc}"
+            info_url = urljoin(origin + "/", "api/shorturlinfo")
             info_params = {"shorturl": surl, "jsToken": js_token}
             if password:
                 info_params["pwd"] = password
@@ -134,35 +127,53 @@ async def fetch_download_link(
                     except Exception:
                         data = {}
 
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                data = {**data, **data["data"]}
+
+            # shorturlinfo on some TeraBox domains returns only share_id/uk.
+            # The legacy share/list endpoint is the source of sign/timestamp
+            # required by /share/download, so call it whenever those are absent.
             if not isinstance(data, dict) or not isinstance(data.get("list"), list) or str(data.get("errno", 0)) != "0":
-                api_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "share/list")
+                data = {}
+            if not all(data.get(k) for k in ("shareid", "sign", "timestamp")):
+                api_url = urljoin(origin + "/", "share/list")
                 params = {
-                    "app_id": "250528",
-                    "web": "1",
-                    "channel": "dubox",
-                    "clienttype": "0",
-                    "jsToken": js_token,
-                    "shorturl": surl,
-                    "root": "1",
+                    "app_id": "250528", "web": "1", "channel": "dubox",
+                    "clienttype": "0", "jsToken": js_token, "shorturl": surl,
+                    "root": "1", "page": "1", "num": "100",
                 }
+                if dp_logid:
+                    params["dp-logid"] = dp_logid
                 if password:
                     params["pwd"] = password
                 async with session.get(api_url, params=params, headers=api_headers) as api_response:
                     body = await api_response.text(errors="ignore")
-                    if api_response.status != 200:
-                        return {
-                            "error": f"TeraBox share API returned HTTP {api_response.status}",
-                            "errno": -1,
-                            "details": body[:300],
-                        }
                     try:
-                        data = await api_response.json(content_type=None)
+                        legacy_data = await api_response.json(content_type=None)
                     except Exception:
                         import json
                         try:
-                            data = json.loads(body)
+                            legacy_data = json.loads(body)
                         except Exception:
-                            return {"error": "TeraBox returned a non-JSON share response", "errno": -1}
+                            legacy_data = {}
+                if isinstance(legacy_data, dict) and isinstance(legacy_data.get("data"), dict):
+                    legacy_data = {**legacy_data, **legacy_data["data"]}
+                if isinstance(legacy_data, dict) and str(legacy_data.get("errno", -1)) == "0":
+                    # Prefer the richer legacy response, retaining any file list
+                    # from shorturlinfo only if the legacy response omitted it.
+                    if not isinstance(legacy_data.get("list"), list) and isinstance(data.get("list"), list):
+                        legacy_data["list"] = data["list"]
+                    data = legacy_data
+                elif not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                    return {"error": "TeraBox did not return usable share metadata",
+                            "errno": legacy_data.get("errno", -1) if isinstance(legacy_data, dict) else -1,
+                            "message": (legacy_data.get("errmsg") or legacy_data.get("show_msg") or "Share metadata unavailable")
+                            if isinstance(legacy_data, dict) else "Share metadata unavailable"}
+
+            # Normalize naming differences across TeraBox frontends.
+            if not data.get("shareid") and data.get("share_id"):
+                data["shareid"] = data["share_id"]
+            data["_dp_logid"] = dp_logid
 
             logging.warning(
                 "TeraBox share metadata: keys=%s errno=%s shareid=%s uk=%s sign=%s timestamp=%s",
@@ -201,6 +212,7 @@ async def fetch_download_link(
                 "uk": data.get("uk"),
                 "sign": data.get("sign"),
                 "timestamp": data.get("timestamp"),
+                "dp_logid": data.get("_dp_logid", ""),
                 "_response_keys": list(data.keys()),
                 "_errno": data.get("errno"),
                 "_errmsg": data.get("errmsg") or data.get("show_msg"),
@@ -301,6 +313,7 @@ async def fetch_direct_links(
                         "channel": "dubox",
                         "clienttype": "0",
                         "jsToken": getattr(files, "js_token", ""),
+                        "dp-logid": metadata.get("dp_logid", ""),
                         "shareid": str(metadata["shareid"]),
                         "sign": str(metadata["sign"]),
                         "timestamp": str(metadata["timestamp"]),
