@@ -115,13 +115,52 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
         if str(data.get("errno", -1)) != "0" or not isinstance(data.get("list"), list):
             return {"error": data.get("errmsg") or data.get("show_msg") or "TeraBox menolak share/list",
                     "errno": data.get("errno", -1), "diagnostic": "authenticated_share_list"}
-        result = FileList(data["list"])
+        # Shared links can point to a folder. The first response then contains
+        # only that directory; enumerate its children using the documented
+        # root/dir pair before attempting to resolve individual file dlinks.
+        collected = []
+        queue = [(item, 0) for item in data["list"] if isinstance(item, dict)]
+        seen_dirs = set()
+        while queue:
+            item, depth = queue.pop(0)
+            is_dir = str(item.get("isdir", item.get("is_dir", "0"))) in ("1", "true", "True")
+            if not is_dir:
+                collected.append(item)
+                continue
+            folder_path = item.get("path") or ""
+            if not folder_path or folder_path in seen_dirs or depth >= 6:
+                continue
+            seen_dirs.add(folder_path)
+            child_params = {
+                **common, "jsToken": token_match.group(1), "shorturl": surl,
+                "root": "0", "dir": folder_path, "page": "1", "num": "100",
+            }
+            if password:
+                child_params["pwd"] = password
+            child_response = await session.get(
+                home + "/share/list", params=child_params,
+                headers={"Referer": home + "/s/1" + surl,
+                         "X-Requested-With": "XMLHttpRequest"},
+            )
+            try:
+                child_data = json.loads(child_response.text)
+            except Exception:
+                continue
+            if isinstance(child_data.get("data"), dict):
+                child_data = {**child_data, **child_data["data"]}
+            if str(child_data.get("errno", -1)) == "0" and isinstance(child_data.get("list"), list):
+                for child in child_data["list"]:
+                    if isinstance(child, dict):
+                        queue.append((child, depth + 1))
+
+        result = FileList(collected)
         result.used_cookies = True
         result.share_metadata = {
             "shareid": data.get("shareid") or data.get("share_id"),
             "uk": data.get("uk"), "home_origin": home,
             "cookie_header": cookie, "_response_keys": list(data.keys()),
-            "_errno": data.get("errno"),
+            "_errno": data.get("errno"), "folder_entries": len(data["list"]),
+            "recursive_files": len(collected),
         }
         result.js_token = token_match.group(1)
         result.share_url = home + "/s/1" + surl
