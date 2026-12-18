@@ -435,6 +435,8 @@ async def _normalize_api2_items(items: List[Dict[str, Any]]) -> List[Dict[str, A
             }
             if item.get("direct_link"):
                 formatted["direct_link"] = item["direct_link"]
+            if item.get("_resolver_debug"):
+                formatted["_resolver_debug"] = item["_resolver_debug"]
             out.append(formatted)
         except Exception:
             continue
