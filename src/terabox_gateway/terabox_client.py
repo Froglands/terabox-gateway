@@ -89,8 +89,9 @@ async def fetch_download_link(
                 return {"error": "TeraBox did not expose a jsToken for this share", "errno": -1,
                         "message": "The share page may require browser verification or a valid session cookie."}
 
-            log_match = re.search(r"""dp-logid[=:"\\s]+([0-9]+)""", html, re.I)
-            dp_logid = log_match.group(1) if log_match else ""
+            # dp-logid is intentionally not forwarded: current TeraBox
+            # share endpoints can reject it with code 460020 (need verify).
+            dp_logid = ""
 
             final_parsed = urlparse(final_url)
             query_surl = parse_qs(final_parsed.query).get("surl", [])
@@ -142,8 +143,6 @@ async def fetch_download_link(
                     "clienttype": "0", "jsToken": js_token, "shorturl": surl,
                     "root": "1", "page": "1", "num": "100",
                 }
-                if dp_logid:
-                    params["dp-logid"] = dp_logid
                 if password:
                     params["pwd"] = password
                 async with session.get(api_url, params=params, headers=api_headers) as api_response:
@@ -313,7 +312,6 @@ async def fetch_direct_links(
                         "channel": "dubox",
                         "clienttype": "0",
                         "jsToken": getattr(files, "js_token", ""),
-                        "dp-logid": metadata.get("dp_logid", ""),
                         "shareid": str(metadata["shareid"]),
                         "sign": str(metadata["sign"]),
                         "timestamp": str(metadata["timestamp"]),
