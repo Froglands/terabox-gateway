@@ -244,8 +244,18 @@ async def fetch_download_link(
             return {"error": "Unsupported TeraBox domain", "errno": -1}
 
         session_cookies = load_cookies()
+        auth_fallback = False
         if session_cookies:
-            return await _authenticated_share_list(url, session_cookies, password)
+            authenticated = await _authenticated_share_list(url, session_cookies, password)
+            if not (isinstance(authenticated, dict) and authenticated.get("error")):
+                return authenticated
+            # A stale/revoked ndus cookie must not disable public share links.
+            # Retry anonymously, but expose the fallback state to API clients.
+            logging.warning(
+                "Authenticated TeraBox resolver failed; trying public share flow (errno=%s)",
+                authenticated.get("errno"),
+            )
+            auth_fallback = True
         timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=20)
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
         request_headers = {
@@ -400,7 +410,8 @@ async def fetch_download_link(
             if not isinstance(files, list):
                 return {"error": "TeraBox response did not contain a file list", "errno": -1}
             result = FileList(files)
-            result.used_cookies = bool(session_cookies)
+            result.used_cookies = bool(session_cookies) and not auth_fallback
+            result.fallback_no_cookie = auth_fallback
             result.share_metadata = {
                 "shareid": data.get("shareid"),
                 "uk": data.get("uk"),
