@@ -354,6 +354,12 @@ async def fetch_direct_links(
                         "fs_id": item.get("fs_id", ""),
                         "path": item.get("path", ""),
                         "is_directory": item.get("isdir") == "1",
+                        "_resolver_debug": {
+                            "share_metadata_fields": [k for k in ("shareid", "uk", "sign", "timestamp") if metadata.get(k)],
+                            "missing_dlinks": len(missing_dlinks),
+                            "has_dlink": bool(dlink),
+                            "has_redirect": bool(direct_link),
+                        },
                     }
                 )
 
