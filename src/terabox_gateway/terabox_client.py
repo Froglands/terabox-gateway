@@ -19,6 +19,9 @@ class FileList(list):
     """Subclass of list to carry additional metadata like fallback_no_cookie."""
     fallback_no_cookie: bool = False
     used_cookies: bool = False
+    share_metadata: Dict[str, Any] = {}
+    js_token: str = ""
+    share_url: str = ""
 
 
 async def fetch_download_link(
@@ -159,6 +162,14 @@ async def fetch_download_link(
                 return {"error": "TeraBox response did not contain a file list", "errno": -1}
             result = FileList(files)
             result.used_cookies = bool(session_cookies)
+            result.share_metadata = {
+                "shareid": data.get("shareid"),
+                "uk": data.get("uk"),
+                "sign": data.get("sign"),
+                "timestamp": data.get("timestamp"),
+            }
+            result.js_token = js_token
+            result.share_url = final_url
             return result
 
     except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
@@ -218,7 +229,7 @@ async def fetch_direct_links(
         if isinstance(files, dict) and "error" in files:
             return files
 
-        # Load cookies for the session (previous code referenced undefined `cookies`)
+        # Load cookies for the session.
         session_cookies = load_cookies()
 
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
@@ -233,6 +244,54 @@ async def fetch_direct_links(
                 results.fallback_no_cookie = files.fallback_no_cookie
             if hasattr(files, "used_cookies"):
                 results.used_cookies = files.used_cookies
+            # The share/list endpoint often returns metadata without dlink.
+            # Request the official share/download endpoint using the metadata
+            # returned by the share page, then match download links by fs_id.
+            metadata = getattr(files, "share_metadata", {}) or {}
+            missing_dlinks = [
+                str(item.get("fs_id"))
+                for item in (files or [])
+                if isinstance(item, dict) and not item.get("dlink") and item.get("fs_id")
+            ]
+            if missing_dlinks and all(metadata.get(k) for k in ("shareid", "uk", "sign", "timestamp")):
+                try:
+                    from urllib.parse import urlparse
+                    share_host = urlparse(getattr(files, "share_url", "")).hostname or "www.terabox.com"
+                    download_api = f"https://{share_host}/share/download"
+                    params = {
+                        "app_id": "250528",
+                        "web": "1",
+                        "channel": "dubox",
+                        "clienttype": "0",
+                        "jsToken": getattr(files, "js_token", ""),
+                        "shareid": str(metadata["shareid"]),
+                        "sign": str(metadata["sign"]),
+                        "timestamp": str(metadata["timestamp"]),
+                    }
+                    form = {
+                        "product": "share",
+                        "nozip": "0",
+                        "fid_list": "[" + ",".join(missing_dlinks) + "]",
+                        "uk": str(metadata["uk"]),
+                        "primaryid": str(metadata["shareid"]),
+                    }
+                    async with session.post(
+                        download_api, params=params, data=form,
+                        headers={"Referer": getattr(files, "share_url", ""), "Content-Type": "application/x-www-form-urlencoded"}
+                    ) as dl_response:
+                        dl_data = await dl_response.json(content_type=None)
+                    if str(dl_data.get("errno", -1)) == "0":
+                        returned = dl_data.get("list") or []
+                        by_id = {str(row.get("fs_id")): row.get("dlink") for row in returned if isinstance(row, dict)}
+                        common_dlink = dl_data.get("dlink")
+                        for row in files:
+                            if isinstance(row, dict):
+                                row["dlink"] = by_id.get(str(row.get("fs_id"))) or common_dlink or row.get("dlink", "")
+                    else:
+                        logging.warning("TeraBox share/download returned errno %s", dl_data.get("errno"))
+                except Exception as exc:
+                    logging.warning("Could not obtain TeraBox download links: %s", exc)
+
             for item in files or []:
                 # Ensure each item is a dict; skip otherwise
 
