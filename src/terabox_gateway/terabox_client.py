@@ -383,8 +383,59 @@ async def fetch_direct_links(
         if isinstance(files, dict) and "error" in files:
             return files
 
-        # Load cookies for the session.
+        # Signed dlinks are tied to the issuing cookie and User-Agent. Resolve
+        # each in a clean Chrome-impersonated session, separate from API cookies.
         session_cookies = load_cookies()
+        metadata = getattr(files, "share_metadata", {}) or {}
+        if session_cookies and metadata.get("home_origin"):
+            from curl_cffi.requests import AsyncSession
+            cookie = _cookie_header(session_cookies)
+            origin = metadata["home_origin"]
+            results = FileList()
+            results.used_cookies = True
+            for item in files or []:
+                if not isinstance(item, dict):
+                    continue
+                dlink = item.get("dlink") or ""
+                direct_link = None
+                cdn_status = None
+                if dlink:
+                    try:
+                        async with AsyncSession(
+                            impersonate="chrome124", timeout=35,
+                            headers={"User-Agent": TERABOX_CHROME_UA,
+                                     "Cookie": cookie, "Referer": origin + "/"},
+                        ) as download_session:
+                            response = await download_session.get(
+                                dlink, allow_redirects=True, stream=True,
+                            )
+                            cdn_status = response.status_code
+                            if cdn_status < 400:
+                                direct_link = str(response.url) or dlink
+                            close = getattr(response, "close", None)
+                            if callable(close):
+                                close()
+                    except Exception as exc:
+                        logging.warning("TeraBox CDN verification failed: %s", type(exc).__name__)
+                results.append({
+                    "filename": item.get("server_filename", "Unknown"),
+                    "size": get_formatted_size(item.get("size", 0)),
+                    "size_bytes": item.get("size", 0),
+                    "link": dlink,
+                    "direct_link": direct_link,
+                    "thumbnail": (item.get("thumbs") or {}).get("url3", ""),
+                    "fs_id": item.get("fs_id", ""),
+                    "path": item.get("path", ""),
+                    "is_directory": item.get("isdir") == "1",
+                    "_resolver_debug": {
+                        "authenticated_home": origin,
+                        "has_dlink": bool(dlink),
+                        "cdn_status": cdn_status,
+                        "has_direct_link": bool(direct_link),
+                        "used_cookie": True,
+                    },
+                })
+            return results
 
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
         async with aiohttp.ClientSession(
