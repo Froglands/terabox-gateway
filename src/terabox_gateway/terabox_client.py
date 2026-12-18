@@ -111,41 +111,58 @@ async def fetch_download_link(
             if not surl:
                 return {"error": "Could not extract TeraBox short share ID", "errno": -1}
 
-            api_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "share/list")
-            params = {
-                "app_id": "250528",
-                "web": "1",
-                "channel": "dubox",
-                "clienttype": "0",
-                "jsToken": js_token,
-                "shorturl": surl,
-                "root": "1",
-            }
-            if password:
-                params["pwd"] = password
-
             api_headers = {
                 **headers,
                 "Accept": "application/json, text/plain, */*",
                 "Referer": final_url,
                 "X-Requested-With": "XMLHttpRequest",
             }
-            async with session.get(api_url, params=params, headers=api_headers) as api_response:
-                body = await api_response.text(errors="ignore")
-                if api_response.status != 200:
-                    return {
-                        "error": f"TeraBox share API returned HTTP {api_response.status}",
-                        "errno": -1,
-                        "details": body[:300],
-                    }
+            # shorturlinfo returns the share signature fields needed by the
+            # download endpoint; share/list is retained as a compatibility fallback.
+            info_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "api/shorturlinfo")
+            info_params = {"shorturl": surl, "jsToken": js_token}
+            if password:
+                info_params["pwd"] = password
+            async with session.get(info_url, params=info_params, headers=api_headers) as info_response:
+                info_body = await info_response.text(errors="ignore")
                 try:
-                    data = await api_response.json(content_type=None)
+                    data = await info_response.json(content_type=None)
                 except Exception:
                     import json
                     try:
-                        data = json.loads(body)
+                        data = json.loads(info_body)
                     except Exception:
-                        return {"error": "TeraBox returned a non-JSON share response", "errno": -1}
+                        data = {}
+
+            if not isinstance(data, dict) or not isinstance(data.get("list"), list) or str(data.get("errno", -1)) != "0":
+                api_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "share/list")
+                params = {
+                    "app_id": "250528",
+                    "web": "1",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "jsToken": js_token,
+                    "shorturl": surl,
+                    "root": "1",
+                }
+                if password:
+                    params["pwd"] = password
+                async with session.get(api_url, params=params, headers=api_headers) as api_response:
+                    body = await api_response.text(errors="ignore")
+                    if api_response.status != 200:
+                        return {
+                            "error": f"TeraBox share API returned HTTP {api_response.status}",
+                            "errno": -1,
+                            "details": body[:300],
+                        }
+                    try:
+                        data = await api_response.json(content_type=None)
+                    except Exception:
+                        import json
+                        try:
+                            data = json.loads(body)
+                        except Exception:
+                            return {"error": "TeraBox returned a non-JSON share response", "errno": -1}
 
             errno = data.get("errno", -1)
             if str(errno) not in ("0", "None"):
