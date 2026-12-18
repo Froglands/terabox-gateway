@@ -148,8 +148,40 @@ async def api():
                     "provided": mode
                 }), 400
             
-            # Build proxy request parameters
-            params = {"mode": mode}
+            # Resolve and health are handled locally on Vercel. These routes
+            # must not depend on the retired Cloudflare Worker.
+            if mode == PROXY_MODE_HEALTH:
+                return jsonify({
+                    "status": "healthy",
+                    "resolver": "vercel-direct",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+
+            if mode == PROXY_MODE_RESOLVE:
+                surl = request.args.get("surl", "").strip()
+                if not surl:
+                    return jsonify({"error": "Missing required parameter: surl"}), 400
+                share_url = f"https://www.terabox.com/s/{surl}"
+                password = request.args.get("pwd", "")
+                files = await fetch_download_link(share_url, password)
+                if isinstance(files, dict) and "error" in files:
+                    code = 400 if files.get("requires_password") else 502
+                    return jsonify(files), code
+                return jsonify({
+                    "source": "live",
+                    "upstream": {"errno": 0, "list": files},
+                    "total_files": len(files),
+                    "resolver": "vercel-direct",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+
+            # Remaining legacy proxy modes are not available in the Vercel-only
+            # deployment. Return an explicit response instead of calling a dead Worker.
+            return jsonify({
+                "error": "This proxy mode is not implemented on Vercel",
+                "mode": mode,
+                "supported_modes": ["resolve", "health"],
+            }), 501
             
             # Add all query parameters except 'mode' to the proxy request
             for key, value in request.args.items():
