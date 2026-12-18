@@ -134,7 +134,7 @@ async def fetch_download_link(
                     except Exception:
                         data = {}
 
-            if not isinstance(data, dict) or not isinstance(data.get("list"), list) or str(data.get("errno", -1)) != "0":
+            if not isinstance(data, dict) or not isinstance(data.get("list"), list) or str(data.get("errno", 0)) != "0":
                 api_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "share/list")
                 params = {
                     "app_id": "250528",
@@ -342,6 +342,9 @@ async def fetch_direct_links(
                         "link": dlink,
                         "direct_link": direct_link,
                         "thumbnail": (item.get("thumbs") or {}).get("url3", ""),
+                        "fs_id": item.get("fs_id", ""),
+                        "path": item.get("path", ""),
+                        "is_directory": item.get("isdir") == "1",
                     }
                 )
 
