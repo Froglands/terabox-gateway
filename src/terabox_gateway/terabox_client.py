@@ -24,222 +24,149 @@ class FileList(list):
 async def fetch_download_link(
     url: str, password: str = ""
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
-    """Fetch file information from TeraBox share link using unified proxy API.
-    
-    This function uses the unified Cloudflare Worker proxy with mode=resolve,
-    which automatically handles jsToken extraction and API calls in a single request.
-    
-    Args:
-        url: TeraBox share URL
-        password: Optional password for protected links
-        
-    Returns:
-        Union[List[Dict[str, Any]], Dict[str, Any]]: List of files or error dict
+    """Resolve a public TeraBox share directly; no third-party proxy required.
+
+    The resolver loads the share page, extracts its short URL and jsToken,
+    then calls TeraBox's share/list endpoint. Cookies are optional and are
+    read from the server environment by load_cookies().
     """
+    import re
+    from urllib.parse import urljoin, urlparse
+
     try:
-        from .config import PROXY_BASE_URL, PROXY_MODE_RESOLVE
-        
-        # Extract surl from URL
-        parsed_url = urlparse(url)
-        if "surl=" in parsed_url.query:
-            surl = parse_qs(parsed_url.query)["surl"][0]
-        elif "/s/" in parsed_url.path:
-            surl = parsed_url.path.split("/s/")[1].split("/")[0].split("?")[0]
-        else:
-            logging.error("Could not extract surl from URL")
-            return {"error": "Invalid URL format", "errno": -1}
-        
-        # Remove leading "1" if present (TeraBox shortcode format)
-        if surl.startswith("1"):
-            surl = surl[1:]
-        
-        # We will attempt with loaded cookies first, and retry without cookies if blocked by verification
-        initial_cookies = load_cookies()
-        attempts = [initial_cookies]
-        # Only add a retry without cookies if we actually have cookies to test with initially
-        if initial_cookies:
-            attempts.append({})
-            
-        for idx, cookies_to_send in enumerate(attempts):
-            is_last_attempt = (idx == len(attempts) - 1)
-            try:
-                # Use unified proxy with mode=resolve for automatic token extraction and API call
-                connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
-                async with aiohttp.ClientSession(connector=connector, cookies=cookies_to_send, headers=headers) as session:
-                    params = {
-                        "mode": PROXY_MODE_RESOLVE,
-                        "surl": surl,
-                        "raw": "1",  # Get raw upstream response instead of simplified format
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return {"error": "Invalid share URL", "errno": -1}
+
+        allowed = (
+            "terabox.com", "terabox.app", "1024terabox.com",
+            "1024tera.com", "teraboxshare.com", "teraboxlink.com",
+            "terafileshare.com", "terasharefile.com", "terasharelink.com",
+        )
+        host = parsed.hostname.lower()
+        if not any(host == d or host.endswith("." + d) for d in allowed):
+            return {"error": "Unsupported TeraBox domain", "errno": -1}
+
+        session_cookies = load_cookies()
+        timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=20)
+        connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
+        request_headers = {
+            **headers,
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Referer": url,
+        }
+
+        async with aiohttp.ClientSession(
+            connector=connector,
+            cookies=session_cookies,
+            headers=request_headers,
+            timeout=timeout,
+        ) as session:
+            async with request_with_retry(
+                session, "GET", url, allow_redirects=True,
+                max_retries=1, retry_statuses=(429, 502, 503, 504)
+            ) as page_response:
+                if page_response.status != 200:
+                    return {
+                        "error": f"TeraBox share page returned HTTP {page_response.status}",
+                        "errno": -1,
                     }
-                    if password:
-                        params["pwd"] = password
-                    
-                    logging.info(f"Fetching file list from unified proxy (mode=resolve, attempt={idx+1}): {PROXY_BASE_URL}")
-                    
-                    async with request_with_retry(session, "GET", PROXY_BASE_URL, params=params) as response:
-                        # Handle non-200 responses
-                        if response.status != 200:
-                            error_text = await response.text()
-                            logging.error(f"Proxy returned {response.status}: {error_text}")
-                            
-                            should_retry = False
-                            try:
-                                import json
-                                err_json = json.loads(error_text)
-                                upstream_err = err_json.get("details", {})
-                                if isinstance(upstream_err, dict):
-                                    upstream_errno = upstream_err.get("errno")
-                                    upstream_msg = upstream_err.get("errmsg", "")
-                                    if upstream_errno == 4000020 or "need verify" in str(upstream_msg).lower():
-                                        if not is_last_attempt:
-                                            logging.warning("Upstream returned 'need verify' with cookies. Retrying without cookies.")
-                                            should_retry = True
-                                        else:
-                                            return {
-                                                "error": "Verification required",
-                                                "errno": 4000020,
-                                                "message": "This link requires password or captcha verification",
-                                                "surl": surl,
-                                                "requires_password": True,
-                                            }
-                            except Exception as e:
-                                logging.debug(f"Failed to parse error response JSON: {e}")
-                            
-                            if should_retry:
-                                continue
-                            
-                            return {
-                                "error": f"Proxy error: {response.status}",
-                                "errno": -1,
-                                "details": error_text[:200]  # Truncate for logging
-                            }
-                        
-                        response_data = await response.json()
-                        
-                        # Check for error response from proxy
-                        if "error" in response_data:
-                            error_msg = response_data.get("error", "Unknown error")
-                            logging.error(f"Proxy error: {error_msg}")
-                            
-                            # Check if this is a token extraction failure (may need cookies)
-                            if "jsToken" in error_msg or "cookie" in error_msg.lower():
-                                return {
-                                    "error": error_msg,
-                                    "errno": -1,
-                                    "message": "Failed to extract authentication tokens. Cookies may be required for this share.",
-                                }
-                            
-                            return {
-                                "error": error_msg,
-                                "errno": -1,
-                            }
-                        
-                        # With raw=1, the response format is: {"source": "live", "upstream": {...}}
-                        # Extract the actual TeraBox API response from upstream
-                        if "upstream" in response_data:
-                            api_response = response_data["upstream"]
-                            logging.info(f"Proxy response source: {response_data.get('source', 'unknown')}")
-                        else:
-                            # Fallback for other formats
-                            api_response = response_data.get("data", response_data)
-                        
-                        # Handle TeraBox API errors
-                        errno = api_response.get("errno", -1)
-                        logging.info(f"Response errno: {errno}")
-                        
-                        # Handle verification required
-                        if errno == 400141 or errno == 4000020:
-                            if not is_last_attempt:
-                                logging.warning(f"Upstream returned errno {errno} with cookies. Retrying without cookies.")
-                                continue
-                            
-                            logging.warning("Link requires verification")
-                            return {
-                                "error": "Verification required",
-                                "errno": errno,
-                                "message": "This link requires password or captcha verification",
-                                "surl": surl,
-                                "requires_password": True,
-                            }
-                        
-                        # Handle other errors
-                        if errno != 0:
-                            error_msg = api_response.get("errmsg", "Unknown error")
-                            logging.error(f"API error {errno}: {error_msg}")
-                            return {"error": error_msg, "errno": errno}
-                        
-                        # Check if we got the file list
-                        if "list" not in api_response:
-                            logging.error(f"No file list in response. Response keys: {list(api_response.keys())}")
-                            return {"error": "No files found in response", "errno": -1}
-                        
-                        files = api_response["list"]
-                        logging.info(f"Found {len(files)} items")
-                        
-                        # If it's a directory (only in full API format), fetch its contents
-                        if files and files[0].get("isdir") == "1":
-                            logging.info("Fetching directory contents")
-                            
-                            # For directory contents, we need to use the API mode with additional parameters
-                            # Extract necessary tokens from the initial response if available
-                            js_token = api_response.get("jsToken")
-                            log_id = api_response.get("dplogid")
-                            
-                            if not js_token:
-                                logging.warning("No jsToken in response for directory listing, returning folder info only")
-                                result_files = FileList(files)
-                                result_files.fallback_no_cookie = (idx > 0)
-                                result_files.used_cookies = (idx == 0 and bool(cookies_to_send))
-                                return result_files
-                            
-                            # Use mode=api for directory contents with the jsToken
-                            from .config import PROXY_MODE_API
-                            
-                            dir_params = {
-                                "mode": PROXY_MODE_API,
-                                "jsToken": js_token,
-                                "shorturl": surl,
-                                "dir": files[0]["path"],
-                                "order": "asc",
-                                "by": "name",
-                            }
-                            if log_id:
-                                dir_params["dplogid"] = log_id
-                            if password:
-                                dir_params["pwd"] = password
-                            
-                            async with request_with_retry(session, "GET", PROXY_BASE_URL, params=dir_params) as dir_response:
-                                if dir_response.status != 200:
-                                    logging.warning("Failed to fetch directory contents, returning folder info")
-                                    result_files = FileList(files)
-                                    result_files.fallback_no_cookie = (idx > 0)
-                                    result_files.used_cookies = (idx == 0 and bool(cookies_to_send))
-                                    return result_files
-                                
-                                dir_data = await dir_response.json()
-                                
-                                # Handle wrapped response for directory listing too
-                                if "data" in dir_data:
-                                    dir_data = dir_data["data"]
-                                
-                                if "list" in dir_data and dir_data.get("errno") == 0:
-                                    files = dir_data["list"]
-                                    logging.info(f"Found {len(files)} files in directory")
-                                else:
-                                    logging.warning("Failed to parse directory contents, returning folder info")
-                        
-                        result_files = FileList(files)
-                        result_files.fallback_no_cookie = (idx > 0)
-                        result_files.used_cookies = (idx == 0 and bool(cookies_to_send))
-                        return result_files
-            except Exception as e:
-                logging.error(f"Error on attempt {idx+1}: {e}", exc_info=True)
-                if is_last_attempt:
-                    return {"error": str(e), "errno": -1}
-                    
-    except Exception as e:
-        logging.error(f"Unexpected error: {e}", exc_info=True)
-        return {"error": str(e), "errno": -1}
+                html = await page_response.text(errors="ignore")
+                final_url = str(page_response.url)
+
+            # The share page can expose jsToken in a direct assignment or in
+            # an encoded eval/decodeURIComponent script.
+            token_patterns = (
+                r"""(?:window\.)?jsToken\s*[:=]\s*["']([^"'\s]+)["']""",
+                r"""jsToken\s*[,=]\s*["']([^"'\s]+)["']""",
+                r"""%22([A-Fa-f0-9]{32,})%22""",
+            )
+            js_token = None
+            for pattern in token_patterns:
+                match = re.search(pattern, html, re.I)
+                if match:
+                    js_token = match.group(1)
+                    break
+            if not js_token:
+                return {
+                    "error": "TeraBox did not expose a jsToken for this share",
+                    "errno": -1,
+                    "message": "The share page may require browser verification or a valid session cookie.",
+                }
+
+            final_parsed = urlparse(final_url)
+            query_surl = parse_qs(final_parsed.query).get("surl", [])
+            if query_surl:
+                surl = query_surl[0]
+            else:
+                match = re.search(r"/s/([^/?#]+)", final_parsed.path)
+                if not match:
+                    match = re.search(r"/s/([^/?#]+)", parsed.path)
+                surl = match.group(1) if match else ""
+            if surl.startswith("1"):
+                surl = surl[1:]
+            if not surl:
+                return {"error": "Could not extract TeraBox short share ID", "errno": -1}
+
+            api_url = urljoin(f"{final_parsed.scheme}://{final_parsed.netloc}/", "share/list")
+            params = {
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "jsToken": js_token,
+                "shorturl": surl,
+                "root": "1",
+            }
+            if password:
+                params["pwd"] = password
+
+            api_headers = {
+                **headers,
+                "Accept": "application/json, text/plain, */*",
+                "Referer": final_url,
+                "X-Requested-With": "XMLHttpRequest",
+            }
+            async with session.get(api_url, params=params, headers=api_headers) as api_response:
+                body = await api_response.text(errors="ignore")
+                if api_response.status != 200:
+                    return {
+                        "error": f"TeraBox share API returned HTTP {api_response.status}",
+                        "errno": -1,
+                        "details": body[:300],
+                    }
+                try:
+                    data = await api_response.json(content_type=None)
+                except Exception:
+                    import json
+                    try:
+                        data = json.loads(body)
+                    except Exception:
+                        return {"error": "TeraBox returned a non-JSON share response", "errno": -1}
+
+            errno = data.get("errno", -1)
+            if str(errno) not in ("0", "None"):
+                message = data.get("errmsg") or data.get("show_msg") or "TeraBox rejected the share request"
+                return {
+                    "error": str(message),
+                    "errno": errno,
+                    "message": str(message),
+                    "requires_password": "pass" in str(message).lower() or errno in (12, -12, 4000020, 400141),
+                }
+
+            files = data.get("list")
+            if not isinstance(files, list):
+                return {"error": "TeraBox response did not contain a file list", "errno": -1}
+            result = FileList(files)
+            result.used_cookies = bool(session_cookies)
+            return result
+
+    except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
+        logging.exception("Direct TeraBox resolver network error")
+        return {"error": f"TeraBox connection failed: {exc.__class__.__name__}", "errno": -1}
+    except Exception as exc:
+        logging.exception("Unexpected direct TeraBox resolver error")
+        return {"error": str(exc), "errno": -1}
 
 
 async def format_file_info(file_data: Dict[str, Any]) -> Dict[str, Any]:
