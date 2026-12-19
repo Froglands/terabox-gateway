@@ -157,18 +157,21 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
         # signed dlinks using the authenticated share/download endpoint.
         share_id = data.get("shareid") or data.get("share_id")
         uk, sign, timestamp = data.get("uk"), data.get("sign"), data.get("timestamp")
-        missing_ids = [
+        # Never trust a dlink embedded in share/list as the final download
+        # URL: it can be stale or scoped to a different account identity. Ask
+        # the official share/download endpoint for fresh links for every file.
+        file_ids = [
             str(row.get("fs_id")) for row in collected
-            if row.get("fs_id") and not row.get("dlink")
+            if row.get("fs_id") and str(row.get("isdir", row.get("is_dir", "0"))) not in ("1", "true", "True")
         ]
-        if missing_ids and all((share_id, uk, sign, timestamp)):
+        if file_ids and all((share_id, uk, sign, timestamp)):
             download_params = {
                 **common, "jsToken": token_match.group(1),
                 "shareid": str(share_id), "sign": str(sign),
                 "timestamp": str(timestamp),
             }
-            for offset in range(0, len(missing_ids), 20):
-                batch = missing_ids[offset:offset + 20]
+            for offset in range(0, len(file_ids), 20):
+                batch = file_ids[offset:offset + 20]
                 form = {
                     "product": "share", "nozip": "0",
                     "fid_list": json.dumps(batch, separators=(",", ":")),
@@ -195,7 +198,7 @@ async def _authenticated_share_list(url: str, cookie_map: Dict[str, str], passwo
                             fid = str(row.get("fs_id", ""))
                             if fid in by_id:
                                 row["dlink"] = by_id[fid]
-                            elif fid in batch and common_dlink:
+                            elif len(batch) == 1 and fid == batch[0] and common_dlink:
                                 row["dlink"] = common_dlink
                     else:
                         logging.warning("Authenticated share/download errno=%s", dl_data.get("errno"))
