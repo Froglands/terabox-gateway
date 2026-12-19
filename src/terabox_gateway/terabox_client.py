@@ -286,11 +286,13 @@ async def fetch_download_link(
                 final_url = str(page_response.url)
 
             # TeraBox's current page embeds both jsToken and dp-logid.
+            # Single-escaped raw regexes are required; double escaping made the
+            # resolver search for literal backslash sequences instead of jsToken.
             token_patterns = (
-                r"""(?:window\\.)?jsToken\\s*[:=]\\s*["']([^"'\\s]+)["']""",
-                r"""jsToken\\s*[,=]\\s*["']([^"'\\s]+)["']""",
+                r"""(?:window\.)?jsToken\s*[:=]\s*["']([^"'\s]+)["']""",
+                r"""["']jsToken["']\s*:\s*["']([^"'\s]+)["']""",
+                r"""jsToken\s*[,=]\s*["']([^"'\s]+)["']""",
                 r"""fn%28%22([^%]+)%22%29""",
-                r"""%22([A-Fa-f0-9]{32,})%22""",
             )
             js_token = next((m.group(1) for p in token_patterns if (m := re.search(p, html, re.I))), None)
             if not js_token:
