@@ -258,6 +258,11 @@ async def fetch_download_link(
                 "Authenticated TeraBox resolver failed; trying public share flow (errno=%s)",
                 authenticated.get("errno"),
             )
+            logging.warning(
+                "Authenticated resolver detail: error=%s diagnostic=%s",
+                authenticated.get("error", "unknown"),
+                authenticated.get("diagnostic", "none"),
+            )
             auth_fallback = True
         timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=20)
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
@@ -296,8 +301,25 @@ async def fetch_download_link(
             )
             js_token = next((m.group(1) for p in token_patterns if (m := re.search(p, html, re.I))), None)
             if not js_token:
+                title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+                title = re.sub(r"\\s+", " ", title_match.group(1)).strip()[:120] if title_match else ""
+                challenge_markers = {
+                    marker: marker.lower() in html.lower()
+                    for marker in ("captcha", "verify", "安全验证", "访问异常", "passport", "wappass")
+                }
+                token_hints = {
+                    "jsToken_text": "jstoken" in html.lower(),
+                    "fn_token_text": "fn%28" in html.lower() or "fn(" in html.lower(),
+                    "html_length": len(html),
+                    "page_title": title,
+                    "final_host": urlparse(final_url).hostname or "",
+                    "final_path": urlparse(final_url).path[:160],
+                    "challenge_markers": challenge_markers,
+                    "cookie_names_sent": sorted(session_cookies.keys()),
+                }
+                logging.warning("TeraBox public share page has no parseable jsToken: %s", token_hints)
                 return {"error": "TeraBox did not expose a jsToken for this share", "errno": -1,
-                        "message": "The share page may require browser verification or a valid session cookie."}
+                        "message": "Share page did not contain a recognizable token. See sanitized gateway diagnostics."}
 
             # dp-logid is intentionally not forwarded: current TeraBox
             # share endpoints can reject it with code 460020 (need verify).
