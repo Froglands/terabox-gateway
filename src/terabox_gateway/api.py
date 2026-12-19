@@ -470,40 +470,100 @@ async def admin_proxy(subpath):
 
 @app.route("/download", methods=["GET"])
 @rate_limit
-async def download_file():
-    """Resolve a shared file and redirect the client to its signed TeraBox URL."""
-    try:
-        surl = (request.args.get("surl") or "").strip()
-        fs_id = (request.args.get("fs_id") or "").strip()
-        password = request.args.get("pwd", "")
-        if not surl or not fs_id:
-            return jsonify({"status": "error", "error": "Required parameters: surl and fs_id"}), 400
-        if len(surl) > 160 or not surl.replace("-", "").replace("_", "").isalnum():
-            return jsonify({"status": "error", "error": "Invalid share ID"}), 400
+def download_file():
+    """Proxy a TeraBox file using the server-side session; preserve byte ranges."""
+    import json
+    import re
+    from urllib.parse import urlparse
+    from curl_cffi import requests as curl_requests
 
-        share_url = f"https://www.terabox.com/s/{surl}"
-        files = await fetch_download_link(share_url, password)
+    surl = (request.args.get("surl") or "").strip()
+    fs_id = (request.args.get("fs_id") or "").strip()
+    password = request.args.get("pwd", "")
+    if not surl or not fs_id:
+        return jsonify({"status": "error", "error": "Required parameters: surl and fs_id"}), 400
+    if len(surl) > 160 or not surl.replace("-", "").replace("_", "").isalnum():
+        return jsonify({"status": "error", "error": "Invalid share ID"}), 400
+    if not fs_id.isdigit():
+        return jsonify({"status": "error", "error": "Invalid fs_id"}), 400
+
+    share_url = f"https://www.terabox.com/s/{surl}"
+    try:
+        files = asyncio.run(fetch_download_link(share_url, password))
         if isinstance(files, dict) and files.get("error"):
             return jsonify({"status": "error", "error": files.get("error"),
                             "errno": files.get("errno")}), 502
-
         selected = next((row for row in files if isinstance(row, dict)
                          and str(row.get("fs_id")) == fs_id), None)
         if not selected:
             return jsonify({"status": "error", "error": "File not found in shared folder"}), 404
-        dlink = selected.get("dlink") or ""
-        if not dlink.startswith("https://") or not any(
-            host in dlink.lower() for host in ("terabox.com", "1024terabox.com", "1024tera.com")
-        ):
-            return jsonify({"status": "error", "error": "TeraBox did not provide a valid signed download URL"}), 502
 
-        response = redirect(dlink, code=302)
+        dlink = selected.get("dlink") or ""
+        parsed = urlparse(dlink)
+        host = (parsed.hostname or "").lower()
+        allowed_hosts = ("terabox.com", "1024terabox.com", "1024tera.com")
+        if parsed.scheme != "https" or not any(host == d or host.endswith("." + d) for d in allowed_hosts):
+            return jsonify({"status": "error", "error": "Invalid TeraBox download host"}), 502
+
+        cookies = load_cookies()
+        upstream_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": share_url,
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+        }
+        client_range = request.headers.get("Range")
+        if client_range:
+            upstream_headers["Range"] = client_range
+
+        session = curl_requests.Session(impersonate="chrome124", timeout=30)
+        upstream = session.get(dlink, headers=upstream_headers, cookies=cookies,
+                               allow_redirects=True, stream=True)
+        final_host = (urlparse(str(upstream.url)).hostname or "").lower()
+        if not any(final_host == d or final_host.endswith("." + d) for d in allowed_hosts):
+            upstream.close()
+            session.close()
+            return jsonify({"status": "error", "error": "Unexpected upstream redirect host"}), 502
+
+        status = upstream.status_code
+        content_type = upstream.headers.get("Content-Type", "application/octet-stream")
+        if status >= 400 or "application/json" in content_type.lower():
+            sample = next(upstream.iter_content(chunk_size=2048), b"")
+            upstream.close()
+            session.close()
+            try:
+                payload = json.loads(sample.decode("utf-8", errors="ignore"))
+                code = payload.get("error_code") or payload.get("errno")
+                message = payload.get("error_msg") or payload.get("errmsg") or "TeraBox rejected the download request"
+            except Exception:
+                code, message = status, "TeraBox CDN returned an error response"
+            logging.warning("TeraBox CDN rejected download: code=%s", code)
+            return jsonify({"status": "error", "error": message, "upstream_code": code}), 502
+
+        def stream_body():
+            try:
+                for chunk in upstream.iter_content(chunk_size=256 * 1024):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream.close()
+                session.close()
+
+        response = Response(stream_body(), status=status, content_type=content_type,
+                            direct_passthrough=True)
+        for header in ("Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"):
+            value = upstream.headers.get(header)
+            if value:
+                response.headers[header] = value
+        response.headers["Accept-Ranges"] = "bytes"
+        response.headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + __import__("urllib.parse", fromlist=["quote"]).quote(selected.get("server_filename") or selected.get("filename") or f"{fs_id}.bin")
         response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
     except Exception as exc:
-        logging.exception("TeraBox download redirect failed")
-        return jsonify({"status": "error", "error": type(exc).__name__}), 500
+        logging.exception("TeraBox proxied download failed")
+        return jsonify({"status": "error", "error": type(exc).__name__}), 502
 
 
 @app.route("/swagger.json", methods=["GET"])
