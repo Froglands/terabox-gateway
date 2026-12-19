@@ -469,6 +469,11 @@ async def admin_proxy(subpath):
 
 
 
+
+@app.route("/player", methods=["GET"])
+def player_page():
+    return Response("<!doctype html><html lang='id'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>TeraBox Player</title><style>body{background:#0b1017;color:#eee;font:16px system-ui;max-width:850px;margin:auto;padding:20px}input,button,select{padding:12px;margin:5px;border-radius:9px;background:#182433;color:white;border:1px solid #456}video{width:100%;background:#000}.item{display:block;width:100%;text-align:left;margin:8px 0;padding:14px}</style><h2>TeraBox Video Player</h2><input id='share' style='width:95%' placeholder='Tempel link TeraBox atau SURL'><input id='pwd' placeholder='Password jika ada'><button id='load'>Muat video</button><p id='status'></p><div id='box' hidden><video id='v' controls playsinline></video><h3 id='title'></h3><select id='quality'></select><button id='dl'>Unduh video</button></div><h3>Daftar video</h3><div id='list'></div><script>let s='',p='',files=[],cur=null;const $=x=>document.getElementById(x);function id(x){let m=x.match(/[?&]surl=([^&#]+)/)||x.match(/\\/s\\/([\\w-]+)/);return m?decodeURIComponent(m[1]):x.trim().replace(/[^\\w-]/g,'')}function url(f,inline){return '/download?surl='+encodeURIComponent(s)+'&fs_id='+f.fs_id+(p?'&pwd='+encodeURIComponent(p):'')+(inline?'&inline=1':'')}function pick(f){cur=f;$('title').textContent=f.filename;$('v').src=url(f,true);$('dl').onclick=()=>location.href=url(f,false);let q=$('quality');q.innerHTML='';let variants=files.filter(x=>x.filename.replace(/(2160p|1440p|1080p|720p|480p|360p|hd|sd)/ig,'').replace(/\\.[^.]+$/,'').toLowerCase()===f.filename.replace(/(2160p|1440p|1080p|720p|480p|360p|hd|sd)/ig,'').replace(/\\.[^.]+$/,'').toLowerCase());variants.forEach(x=>{let o=document.createElement('option');o.value=x.fs_id;o.textContent=(x.filename.match(/(2160p|1440p|1080p|720p|480p|360p|HD|SD)/i)||['Sumber asli'])[0];o.selected=x.fs_id===f.fs_id;q.append(o)});q.onchange=()=>pick(variants.find(x=>String(x.fs_id)===q.value))} $('load').onclick=async()=>{s=id($('share').value);p=$('pwd').value; $('status').textContent='Memuat…';try{let r=await fetch('/api?url='+encodeURIComponent('https://www.terabox.com/s/'+s)+(p?'&pwd='+encodeURIComponent(p):''));let d=await r.json();if(!r.ok||d.status!=='success')throw Error(d.message||d.error||'Gagal');files=d.files.filter(x=>!x.is_directory&&/\\.(mp4|m4v|mov|webm|mkv|avi|3gp|ts)$/i.test(x.filename));$('list').innerHTML='';files.forEach(f=>{let b=document.createElement('button');b.className='item';b.textContent=f.filename+' · '+(f.size||'');b.onclick=()=>pick(f);$('list').append(b)});$('box').hidden=!files.length;$('status').textContent=files.length+' video ditemukan';if(files.length)pick(files[0])}catch(e){$('status').textContent=e.message}};</script></html>", mimetype="text/html")
+
 @app.route("/download", methods=["GET"])
 @rate_limit
 def download_file():
@@ -557,7 +562,9 @@ def download_file():
             if value:
                 response.headers[header] = value
         response.headers["Accept-Ranges"] = "bytes"
-        response.headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + __import__("urllib.parse", fromlist=["quote"]).quote(selected.get("server_filename") or selected.get("filename") or f"{fs_id}.bin")
+        filename = selected.get("server_filename") or selected.get("filename") or f"{fs_id}.bin"
+        disposition = "inline" if request.args.get("inline", "").lower() in ("1", "true", "yes") else "attachment"
+        response.headers["Content-Disposition"] = disposition + "; filename*=UTF-8''" + __import__("urllib.parse", fromlist=["quote"]).quote(filename)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
